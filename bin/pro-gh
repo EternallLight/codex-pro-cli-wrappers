@@ -1,0 +1,163 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+MODEL="${CODEX_PRO_MODEL:-gpt-5.3-codex-spark}"
+PROMPT_FILE="${CODEX_PRO_PROMPT:-$HOME/.local/share/codex-pro/prompts/pro-gh.md}"
+
+usage() {
+  cat <<'EOF'
+Usage: pro-gh <question>
+       echo "<question>" | pro-gh
+
+Fast GitHub-focused Codex wrapper using Spark and the GitHub CLI.
+EOF
+}
+
+date_offset_days() {
+  local days="$1"
+  date -v"${days}"d '+%F' 2>/dev/null || date -d "${days} days" '+%F'
+}
+
+last_iso_week_range() {
+  local dow start end
+  dow="$(date '+%u')"
+  start="$(date_offset_days "-$((dow + 6))")"
+  end="$(date_offset_days "-$dow")"
+  print -r -- "$start..$end"
+}
+
+rolling_week_range() {
+  local start end
+  start="$(date_offset_days "-7")"
+  end="$(date '+%F')"
+  print -r -- "$start..$end"
+}
+
+activity_range_for_prompt() {
+  local prompt_lc="${1:l}"
+
+  if [[ "$prompt_lc" == *"last week"* ]]; then
+    print -r -- "$(last_iso_week_range)|previous ISO calendar week"
+    return 0
+  fi
+
+  if [[ "$prompt_lc" == *"past week"* || "$prompt_lc" == *"last 7 days"* ]]; then
+    print -r -- "$(rolling_week_range)|rolling previous 7 days"
+    return 0
+  fi
+
+  return 1
+}
+
+should_prefetch_activity() {
+  local prompt_lc="${1:l}"
+  [[ "$prompt_lc" == *"working on"* || "$prompt_lc" == *"github activity"* || "$prompt_lc" == *"activity summary"* ]]
+}
+
+compact_issue_pr_json() {
+  jq '[.[] | {repo:.repository.nameWithOwner, number, state, title, updatedAt, url}]' "$1" 2>/dev/null || print -- '[]'
+}
+
+compact_commit_json() {
+  jq '[.[] | {repo:.repository.fullName, sha:(.sha[0:12]), message:(.commit.message | split("\n")[0]), authoredAt:.commit.author.date, url}]' "$1" 2>/dev/null || print -- '[]'
+}
+
+github_activity_evidence() {
+  local range_info="$1"
+  local range="${range_info%%|*}"
+  local range_label="${range_info#*|}"
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+
+  {
+    gh search prs --author=@me --updated "$range" --json title,url,repository,state,updatedAt,number --limit 40 >"$tmpdir/authored_prs.json" 2>/dev/null &
+    gh search prs --reviewed-by=@me --updated "$range" --json title,url,repository,state,updatedAt,number --limit 30 >"$tmpdir/reviewed_prs.json" 2>/dev/null &
+    gh search issues --author=@me --updated "$range" --json title,url,repository,state,updatedAt,number --limit 30 >"$tmpdir/authored_issues.json" 2>/dev/null &
+    gh search issues --commenter=@me --updated "$range" --include-prs --json title,url,repository,state,updatedAt,number --limit 30 >"$tmpdir/commented_items.json" 2>/dev/null &
+    gh search commits --author=@me --author-date "$range" --json commit,repository,sha,url --limit 40 >"$tmpdir/commits.json" 2>/dev/null &
+    wait || true
+
+    print -- "Range: $range ($range_label)"
+    print -- "Authored PRs:"
+    compact_issue_pr_json "$tmpdir/authored_prs.json"
+    print -- "Reviewed PRs:"
+    compact_issue_pr_json "$tmpdir/reviewed_prs.json"
+    print -- "Authored issues:"
+    compact_issue_pr_json "$tmpdir/authored_issues.json"
+    print -- "Commented issues/PRs:"
+    compact_issue_pr_json "$tmpdir/commented_items.json"
+    print -- "Authored commits:"
+    compact_commit_json "$tmpdir/commits.json"
+  } always {
+    rm -rf "$tmpdir"
+  }
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ ! -r "$PROMPT_FILE" ]]; then
+  print -u2 -- "pro-gh: missing prompt file: $PROMPT_FILE"
+  exit 1
+fi
+
+if ! command -v codex >/dev/null 2>&1; then
+  print -u2 -- "pro-gh: codex is not on PATH"
+  exit 1
+fi
+
+if ! command -v gh >/dev/null 2>&1; then
+  print -u2 -- "pro-gh: gh is not on PATH"
+  exit 1
+fi
+
+user_prompt="$*"
+if [[ -z "$user_prompt" && ! -t 0 ]]; then
+  user_prompt="$(cat)"
+fi
+
+if [[ -z "${user_prompt//[[:space:]]/}" ]]; then
+  usage >&2
+  exit 2
+fi
+
+if [[ "${CODEX_PRO_DISABLE_PREFETCH:-0}" != "1" ]] && should_prefetch_activity "$user_prompt"; then
+  if range_info="$(activity_range_for_prompt "$user_prompt")"; then
+    evidence="$(github_activity_evidence "$range_info")"
+    user_prompt+=$'\n\n<github_activity_evidence>\n'
+    user_prompt+="$evidence"
+    user_prompt+=$'\n</github_activity_evidence>\n'
+    user_prompt+="Use this evidence first. Do not run extra GitHub queries unless the evidence is clearly insufficient."
+  fi
+fi
+
+system_prompt="$(<"$PROMPT_FILE")"
+system_prompt+=$'\n\nRuntime context:\n'
+system_prompt+="Current local time: $(date '+%Y-%m-%d %H:%M:%S %Z')"$'\n'
+system_prompt+="Working directory: $PWD"$'\n'
+
+if gh_login="$(gh api user --jq .login 2>/dev/null)"; then
+  system_prompt+="Authenticated GitHub login: $gh_login"$'\n'
+else
+  system_prompt+="Authenticated GitHub login: unavailable; run gh auth status if needed"$'\n'
+fi
+
+toml_escaped="${system_prompt//\\/\\\\}"
+toml_escaped="${toml_escaped//\"/\\\"}"
+toml_escaped="${toml_escaped//$'\n'/\\n}"
+
+codex --dangerously-bypass-approvals-and-sandbox \
+  --disable plugins \
+  -c 'project_doc_max_bytes=0' \
+  -c 'skills.include_instructions=false' \
+  -c 'include_apps_instructions=false' \
+  -c 'memories.use_memories=false' \
+  -m "$MODEL" \
+  -c 'model_reasoning_effort="low"' \
+  -c "developer_instructions=\"${toml_escaped}\"" \
+  exec \
+  --skip-git-repo-check \
+  --ignore-rules \
+  "$user_prompt" 2>/dev/null

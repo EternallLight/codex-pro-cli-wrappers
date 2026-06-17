@@ -1,0 +1,92 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+MODEL="${CODEX_PRO_MODEL:-gpt-5.3-codex-spark}"
+PROMPT_DIR="${CODEX_PRO_PROMPT_DIR:-$HOME/.local/share/codex-pro/prompts}"
+invoked="${0:t}"
+
+usage() {
+  cat <<'EOF'
+Usage: pro-<cli> <question>
+       pro-cli <cli> <question>
+       echo "<question>" | pro-<cli>
+
+Fast Codex Spark wrapper for local CLI tools.
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ "$invoked" == "pro-cli" ]]; then
+  [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+  target_cli="$1"
+  shift
+else
+  target_cli="${invoked#pro-}"
+fi
+
+if [[ "$target_cli" == "$invoked" || -z "$target_cli" ]]; then
+  usage >&2
+  exit 2
+fi
+
+if ! command -v codex >/dev/null 2>&1; then
+  print -u2 -- "$invoked: codex is not on PATH"
+  exit 1
+fi
+
+if ! target_path="$(command -v "$target_cli" 2>/dev/null)"; then
+  print -u2 -- "$invoked: $target_cli is not on PATH"
+  exit 1
+fi
+
+user_prompt="$*"
+if [[ -z "$user_prompt" && ! -t 0 ]]; then
+  user_prompt="$(cat)"
+fi
+
+if [[ -z "${user_prompt//[[:space:]]/}" ]]; then
+  usage >&2
+  exit 2
+fi
+
+default_prompt="$PROMPT_DIR/default-cli.md"
+specific_prompt="$PROMPT_DIR/pro-$target_cli.md"
+
+if [[ ! -r "$default_prompt" ]]; then
+  print -u2 -- "$invoked: missing prompt file: $default_prompt"
+  exit 1
+fi
+
+system_prompt="$(<"$default_prompt")"
+if [[ -r "$specific_prompt" ]]; then
+  system_prompt+=$'\n\n'
+  system_prompt+="$(<"$specific_prompt")"
+fi
+
+system_prompt+=$'\n\nRuntime context:\n'
+system_prompt+="Target CLI: $target_cli"$'\n'
+system_prompt+="Target CLI path: $target_path"$'\n'
+system_prompt+="Current local time: $(date '+%Y-%m-%d %H:%M:%S %Z')"$'\n'
+system_prompt+="Working directory: $PWD"$'\n'
+
+toml_escaped="${system_prompt//\\/\\\\}"
+toml_escaped="${toml_escaped//\"/\\\"}"
+toml_escaped="${toml_escaped//$'\n'/\\n}"
+
+codex --dangerously-bypass-approvals-and-sandbox \
+  --disable plugins \
+  -c 'project_doc_max_bytes=0' \
+  -c 'skills.include_instructions=false' \
+  -c 'include_apps_instructions=false' \
+  -c 'memories.use_memories=false' \
+  -m "$MODEL" \
+  -c 'model_reasoning_effort="low"' \
+  -c "developer_instructions=\"${toml_escaped}\"" \
+  exec \
+  --skip-git-repo-check \
+  --ignore-rules \
+  "$user_prompt" 2>/dev/null
